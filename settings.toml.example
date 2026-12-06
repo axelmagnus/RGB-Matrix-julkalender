@@ -1,0 +1,7 @@
+# Copy this file to settings.toml and fill in your own values
+
+CIRCUITPY_WIFI_SSID = "your-wifi-ssid"
+CIRCUITPY_WIFI_PASSWORD = "your-wifi-password"
+OPENWEATHER_TOKEN = "your-openweathermap-api-key"
+AIO_USERNAME = "your-adafruit-io-username"
+AIO_KEY = "your-adafruit-io-key"

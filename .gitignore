@@ -1,4 +1,5 @@
 secrets.py
+settings.toml
 *.pyc
 __pycache__/
 .DS_Store
