@@ -17,20 +17,30 @@ matrixportal = MatrixPortal(status_neopixel=board.NEOPIXEL)
 # Get the display
 display = matrixportal.display
 
-# Create a group for the left side (image)
+# Create a group for the left side (spritesheet)
 left_group = displayio.Group(x=0, y=0)
 
 # Create a group for the right side (countdown)
 right_group = displayio.Group(x=32, y=0)
 
-# Load and display the image on the left side (32x32)
+# Load spritesheet (16 sprites, 4x4 grid)
 try:
     image, palette = ImageLoad.load("xmasicons.png")
-    image_sprite = displayio.TileGrid(image, pixel_shader=palette)
-    left_group.append(image_sprite)
-    print("✅ Image loaded successfully")
+    # Create a TileGrid with 1x1 visible tiles, 32x32 pixel tiles
+    # The spritesheet is 128x128 (4x4 sprites of 32x32 each)
+    tile_grid = displayio.TileGrid(
+        image,
+        pixel_shader=palette,
+        width=1,
+        height=1,
+        tile_width=32,
+        tile_height=32,
+    )
+    left_group.append(tile_grid)
+    print("✅ Spritesheet loaded (16 sprites)")
 except Exception as e:
-    print(f"❌ Error loading image: {e}")
+    print(f"❌ Error loading spritesheet: {e}")
+    tile_grid = None
 
 # Add the groups to the main display
 display.root_group.append(left_group)
@@ -69,6 +79,10 @@ def days_until_christmas():
 print("🎄 Advent Calendar Display Started")
 print(f"Days until Christmas: {days_until_christmas()}")
 
+sprite_index = 0
+sprite_timer = 0
+sprite_interval = 10  # Change sprite every 10 seconds
+
 while True:
     wdt.feed()
     try:
@@ -77,7 +91,18 @@ while True:
         # Update the countdown display
         matrixportal.set_text(str(days), countdown_text)
         
-        # Update every 60 seconds
+        # Cycle through sprites every 10 seconds
+        sprite_timer += 1
+        if sprite_timer >= sprite_interval:
+            sprite_timer = 0
+            sprite_index = (sprite_index + 1) % 16
+            
+            if tile_grid is not None:
+                # Set the tile index (0-15 for 4x4 grid)
+                tile_grid[0, 0] = sprite_index
+                print(f"Sprite: {sprite_index + 1}/16")
+        
+        # Update every 1 second
         time.sleep(1)
         
     except Exception as e:
