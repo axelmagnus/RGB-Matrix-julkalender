@@ -1,6 +1,10 @@
 import math
+import os
 import random
+import socketpool
 import time
+import wifi
+import adafruit_ntp
 from adafruit_matrixportal.matrix import Matrix
 import adafruit_imageload
 import board
@@ -15,8 +19,84 @@ from adafruit_display_text.label import Label
 
 supervisor.runtime.autoreload = True
 
-if time.localtime().tm_year < 2026:
-    rtc.RTC().datetime = time.struct_time((2026, 12, 9, 19, 10, 0, 2, 343, -1))
+TIMEZONE = os.getenv("TIMEZONE")
+if TIMEZONE != "Europe/Stockholm":
+    raise ValueError('Set TIMEZONE = "Europe/Stockholm" in settings.toml')
+
+
+def format_clock(clock):
+    return "{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(
+        clock.tm_year,
+        clock.tm_mon,
+        clock.tm_mday,
+        clock.tm_hour,
+        clock.tm_min,
+        clock.tm_sec,
+    )
+
+
+def last_sunday_of_month(year, month):
+    century = year // 100
+    year_in_century = year % 100
+    weekday = (
+        31
+        + 13 * (month + 1) // 5
+        + year_in_century
+        + year_in_century // 4
+        + century // 4
+        + 5 * century
+    ) % 7
+    return 31 - ((weekday + 6) % 7)
+
+
+def is_stockholm_dst(utc_time):
+    dst_starts = (3, last_sunday_of_month(utc_time.tm_year, 3), 1)
+    dst_ends = (10, last_sunday_of_month(utc_time.tm_year, 10), 1)
+    utc_clock = (utc_time.tm_mon, utc_time.tm_mday, utc_time.tm_hour)
+    return dst_starts <= utc_clock < dst_ends
+
+
+def stockholm_time(utc_time=None):
+    if utc_time is None:
+        utc_time = time.localtime()
+    utc_seconds = time.mktime((
+        utc_time.tm_year,
+        utc_time.tm_mon,
+        utc_time.tm_mday,
+        utc_time.tm_hour,
+        utc_time.tm_min,
+        utc_time.tm_sec,
+        utc_time.tm_wday,
+        utc_time.tm_yday,
+        0,
+    ))
+    offset = 2 * 3600 if is_stockholm_dst(utc_time) else 3600
+    return time.localtime(utc_seconds + offset)
+
+
+def sync_clock_from_ntp():
+    ssid = os.getenv("CIRCUITPY_WIFI_SSID")
+    password = os.getenv("CIRCUITPY_WIFI_PASSWORD")
+    if not wifi.radio.connected:
+        if not ssid or password is None:
+            print("NTP sync skipped: Wi-Fi settings are missing")
+            return False
+        wifi.radio.connect(ssid, password, timeout=10)
+
+    pool = socketpool.SocketPool(wifi.radio)
+    ntp = adafruit_ntp.NTP(pool, tz_offset=0, socket_timeout=1)
+    utc_time = ntp.datetime
+    rtc.RTC().datetime = utc_time
+    print("NTP time (UTC):", format_clock(utc_time))
+    return True
+
+
+print("RTC before NTP:", format_clock(time.localtime()))
+try:
+    sync_clock_from_ntp()
+except (OSError, ArithmeticError) as error:
+    print("NTP sync failed; retaining existing RTC:", error)
+print("Countdown time (Europe/Stockholm):", format_clock(stockholm_time()))
 
 matrix = Matrix(width=64, height=32, bit_depth=6)
 display = matrix.display
@@ -51,10 +131,27 @@ snow_palette[2] = 0xE2F4FF
 snow_palette[3] = 0xFFFFFF
 snow_grid = displayio.TileGrid(snow_bitmap, pixel_shader=snow_palette)
 root_group.append(snow_grid)
+blowing_source_bitmap = displayio.Bitmap(64, 32, 4)
+blowing_bitmap = displayio.Bitmap(64, 32, 4)
+blowing_previous_bitmap = displayio.Bitmap(64, 32, 1)
+blowing_grid = displayio.TileGrid(
+    blowing_bitmap,
+    pixel_shader=snow_palette,
+    x=64,
+)
+root_group.append(blowing_grid)
 display.root_group = root_group
 
+SNOW_PILE_LIMIT = 10
+SNOW_BLOW_SPEED = 18
+SNOW_BLOW_DURATION = 4.0
+snow_piles = [[] for _ in range(64)]
+rendered_snow_piles = [[] for _ in range(64)]
+blowing_active = False
+blowing_x = 0
 original_palette = [palette[i] for i in range(len(palette))]
 flakes = []
+previous_flake_pixels = []
 for _ in range(16):
     flakes.append([
         random.random() * 64,
@@ -103,21 +200,115 @@ def update_fade(now):
 
 
 def days_until_christmas():
-    now = time.localtime()
+    now = stockholm_time()
     if (now.tm_mon, now.tm_mday) == (12, 24):
         return 0
     year = now.tm_year + ((now.tm_mon, now.tm_mday) > (12, 24))
-    xmas = time.mktime((year, 12, 24, 0, 0, 0, 0, 0, -1))
-    now_sec = time.mktime(now)
-    return max(0, int((xmas - now_sec) // 86400))
+    christmas = time.mktime((year, 12, 24, 0, 0, 0, 0, 0, 0))
+    today = time.mktime((now.tm_year, now.tm_mon, now.tm_mday, 0, 0, 0, 0, 0, 0))
+    return max(0, int((christmas - today) // 86400))
+
+
+def settle_snow_piles():
+    changed_columns = []
+    while True:
+        moved = False
+        for column, pile in enumerate(snow_piles):
+            for neighbor in (column - 1, column + 1):
+                if 0 <= neighbor < 64 and len(pile) > len(snow_piles[neighbor]) + 2:
+                    snow_piles[neighbor].append(pile.pop())
+                    if column not in changed_columns:
+                        changed_columns.append(column)
+                    if neighbor not in changed_columns:
+                        changed_columns.append(neighbor)
+                    moved = True
+                    break
+        if not moved:
+            return changed_columns
+
+
+def draw_snow_pile_columns(columns):
+    for column in columns:
+        pile = snow_piles[column]
+        rendered = rendered_snow_piles[column]
+        pile_start = 32 - len(pile)
+        rendered_start = 32 - len(rendered)
+        for row in range(min(pile_start, rendered_start), 32):
+            pile_offset = row - pile_start
+            rendered_offset = row - rendered_start
+            color = pile[pile_offset] if 0 <= pile_offset < len(pile) else 0
+            old_color = rendered[rendered_offset] if 0 <= rendered_offset < len(rendered) else 0
+            if color != old_color:
+                snow_bitmap[column, row] = color
+        rendered[:] = pile
+
+
+def start_snow_blow():
+    global blowing_active, blowing_x
+    blowing_source_bitmap.fill(0)
+    blowing_bitmap.fill(0)
+    blowing_previous_bitmap.fill(0)
+    for column, pile in enumerate(snow_piles):
+        pile_start = 32 - len(pile)
+        for offset, color in enumerate(pile):
+            blowing_source_bitmap[column, pile_start + offset] = color
+        pile.clear()
+        rendered_snow_piles[column].clear()
+    snow_bitmap.fill(0)
+    blowing_x = 0
+    blowing_grid.x = 0
+    blowing_active = True
+
+
+def update_snow_blow(delta):
+    global blowing_active, blowing_x
+    if not blowing_active:
+        return
+
+    blowing_x += delta
+    for x in range(64):
+        for y in range(32):
+            if blowing_previous_bitmap[x, y]:
+                blowing_bitmap[x, y] = 0
+                blowing_previous_bitmap[x, y] = 0
+
+    if blowing_x >= SNOW_BLOW_DURATION:
+        blowing_active = False
+        blowing_source_bitmap.fill(0)
+        return
+
+    drift = SNOW_BLOW_SPEED * blowing_x
+    for source_x in range(64):
+        vertical_flutter = math.sin(blowing_x * 3 + source_x * 0.25) * 0.6
+        for source_y in range(32):
+            color = blowing_source_bitmap[source_x, source_y]
+            if color == 0:
+                continue
+
+            gust = (1 + math.sin(blowing_x * 3 + source_x * 0.18 + source_y * 0.3)) * 0.4
+            x = int(round(source_x - drift - gust))
+            y = int(round(source_y + vertical_flutter))
+            if 0 <= x < 64 and 0 <= y < 32:
+                blowing_bitmap[x, y] = color
+                blowing_previous_bitmap[x, y] = 1
 
 
 def update_snow(now):
     global last_snow_update
     delta = min(now - last_snow_update, 0.25)
     last_snow_update = now
-    snow_bitmap.fill(0)
 
+    update_snow_blow(delta)
+
+    for px, py in previous_flake_pixels:
+        pile = snow_piles[px]
+        pile_offset = py - (32 - len(pile))
+        color = pile[pile_offset] if 0 <= pile_offset < len(pile) else 0
+        snow_bitmap[px, py] = color
+    previous_flake_pixels.clear()
+
+    changed_columns = []
+    current_flake_pixels = []
     for flake in flakes:
         previous_row = math.floor(flake[1])
         flake[1] += flake[2] * delta
@@ -127,18 +318,46 @@ def update_snow(now):
                 flake[0] += random.choice((-1, 1))
         flake[0] %= 64
 
+        x = int(round(flake[0])) % 64
+        pattern = ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)) if flake[4] else ((0, 0),)
+        landing_row = 32
+        for dx, dy in pattern:
+            column = (x + dx) % 64
+            surface_row = 31 - len(snow_piles[column])
+            landing_row = min(landing_row, surface_row - dy)
+
+        if flake[1] >= landing_row:
+            for dx, _ in pattern:
+                column = (x + dx) % 64
+                snow_piles[column].append(flake[3])
+                if column not in changed_columns:
+                    changed_columns.append(column)
+            flake[0] = random.random() * 64
+            flake[1] = -2
+            if any(len(pile) >= SNOW_PILE_LIMIT for pile in snow_piles):
+                start_snow_blow()
+            else:
+                for column in settle_snow_piles():
+                    if column not in changed_columns:
+                        changed_columns.append(column)
+            continue
+
         if flake[1] >= 32:
             flake[0] = random.random() * 64
             flake[1] = -2
+            continue
 
-        x = int(round(flake[0]))
         y = int(round(flake[1]))
-        pattern = ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)) if flake[4] else ((0, 0),)
         for dx, dy in pattern:
-            px = x + dx
+            px = (x + dx) % 64
             py = y + dy
-            if 0 <= px < 64 and 0 <= py < 32:
-                snow_bitmap[px, py] = flake[3]
+            if 0 <= py < 32:
+                current_flake_pixels.append((px, py, flake[3]))
+
+    draw_snow_pile_columns(changed_columns)
+    for px, py, color in current_flake_pixels:
+        snow_bitmap[px, py] = color
+        previous_flake_pixels.append((px, py))
 
 
 idx = 0

@@ -2,6 +2,7 @@
 
 CIRCUITPY_WIFI_SSID = "your-wifi-ssid"
 CIRCUITPY_WIFI_PASSWORD = "your-wifi-password"
+TIMEZONE = "Europe/Stockholm"
 OPENWEATHER_TOKEN = "your-openweathermap-api-key"
 AIO_USERNAME = "your-adafruit-io-username"
 AIO_KEY = "your-adafruit-io-key"
